@@ -12,14 +12,14 @@ Labels, per 299 px patch at 20 cm (a regular grid plus a grid shifted by half
 a patch):
     positive   at least --min-pixels reference panel pixels
     negative   no reference panel pixel
-    ignored    anything else, and "negative" patches the French classifier
+    ignored    anything else, and "negative" patches the starting classifier
                scores at --ignore-score or more: the reference is incomplete,
                and those are mostly real panels nobody mapped.
 
-Classifier: positives, hard negatives (French score >= 0.1) and as many random
+Classifier: positives, hard negatives (starting score >= 0.1) and as many random
 negatives as positives, re-drawn every epoch.
 Segmenter: positives with their reference mask, and the hard negatives the
-classifier would let through (French score >= 0.4) with an empty mask.
+classifier would let through (starting score >= 0.4) with an empty mask.
 
 First test (Malmö, 6 tiles, OpenStreetMap panels): the fine-tuned classifier
 raised recall clearly; the fine-tuned segmenter drew small fragments (the
@@ -40,6 +40,7 @@ import numpy as np
 import rasterio.features
 import torch
 from shapely.geometry import box
+from shapely.ops import unary_union
 from torch.nn import functional as F
 
 import zero_shot as zs
@@ -47,24 +48,38 @@ import zero_shot as zs
 PATCH = zs.PATCH
 
 
-def load_tiles(paths, truth_path):
-    """[(image (3,H,W) uint8, reference mask (H,W) uint8)] for every tile."""
+def load_tiles(paths, truth_path, merge_m):
+    """
+    [(image (3,H,W) uint8, reference mask (H,W) uint8)] for every tile.
+
+    Reference polygons closer than 2 * merge_m are merged into one array
+    (OpenStreetMap outlines each row of modules; the models are trained on
+    whole installations).
+    """
     tiles, truth = [], None
     for path in paths:
         arr, transform, crs = zs.load_image(path)
         if truth is None:
             truth = zs.read_geojson(truth_path, crs)
         extent = box(*zs.image_bounds(arr, transform))
-        shapes = [(t, 1) for t in truth if t.intersects(extent)]
+        near   = [t.buffer(merge_m) for t in truth if t.intersects(extent)]
+        merged = unary_union(near).buffer(-merge_m) if near else None
+        shapes = [(merged, 1)] if near else []
         mask = rasterio.features.rasterize(shapes, out_shape=arr.shape[1:], transform=transform,
                                            dtype='uint8') if shapes else np.zeros(arr.shape[1:], np.uint8)
-        print('  {} reference panels'.format(len(shapes)))
+        print('  {} reference panels'.format(len(near)))
         tiles.append((arr, mask))
     return tiles
 
 
-def label_patches(tiles, classifier, device, min_pixels, ignore_score):
-    """Lists of (tile index, x, y, French score): positives, negatives."""
+def label_patches(tiles, classifier, device, min_pixels, ignore_score, old, old_min_score):
+    """
+    Lists of (tile index, x, y, score of the starting classifier): positives, negatives.
+
+    Tiles whose index is in `old` were flown before the reference was mapped:
+    a positive there is kept only when the starting classifier scores it at
+    old_min_score or more, the panel may not have been installed yet.
+    """
     positives, negatives = [], []
     for t, (arr, mask) in enumerate(tiles):
         height, width = mask.shape
@@ -75,7 +90,8 @@ def label_patches(tiles, classifier, device, min_pixels, ignore_score):
         for (x, y), score in scored:
             pixels = int(mask[y:y + PATCH, x:x + PATCH].sum())
             if pixels >= min_pixels:
-                positives.append((t, x, y, score))
+                if t not in old or score >= old_min_score:
+                    positives.append((t, x, y, score))
             elif pixels == 0 and score < ignore_score:
                 negatives.append((t, x, y, score))
     return positives, negatives
@@ -125,6 +141,11 @@ def main():
     parser.add_argument('--image', action='append', required=True, help='training orthophoto (repeatable)')
     parser.add_argument('--truth', required=True, help='WGS84 GeoJSON of reference panels')
     parser.add_argument('--out', required=True, help='folder for the fine-tuned weights')
+    parser.add_argument('--old-image', action='append', default=[],
+                        help='training orthophoto older than the reference (repeatable)')
+    parser.add_argument('--old-min-score', type=float, default=0.2)
+    parser.add_argument('--start-dir', help='weights to start from (default: French weights from the Hub)')
+    parser.add_argument('--merge', type=float, default=0.75, help='merge reference polygons closer than 2x this (m)')
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--min-pixels', type=int, default=50, help='reference pixels for a positive patch (50 = 2 m2)')
     parser.add_argument('--ignore-score', type=float, default=0.65)
@@ -138,9 +159,11 @@ def main():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     os.makedirs(args.out, exist_ok=True)
 
-    tiles = load_tiles(args.image, args.truth)
-    classifier = zs.load_model('model_bdappv_cls', device)
-    positives, negatives = label_patches(tiles, classifier, device, args.min_pixels, args.ignore_score)
+    tiles = load_tiles(args.image + args.old_image, args.truth, args.merge)
+    old   = set(range(len(args.image), len(tiles)))
+    classifier = zs.load_model('model_bdappv_cls', device, args.start_dir)
+    positives, negatives = label_patches(tiles, classifier, device, args.min_pixels, args.ignore_score,
+                                         old, args.old_min_score)
     hard = [n for n in negatives if n[3] >= 0.1]
     easy = [n for n in negatives if n[3] < 0.1]
     print('patches: {} positive, {} hard negative, {} easy negative'.format(len(positives), len(hard), len(easy)))
@@ -169,7 +192,7 @@ def main():
     def seg_loss(model, images, masks, _):
         return F.binary_cross_entropy_with_logits(model(images)['out'].float(), masks)
 
-    segmenter = train(zs.load_model('model_bdappv_seg', device), device, args.epochs, args.seg_lr, 8,
+    segmenter = train(zs.load_model('model_bdappv_seg', device, args.start_dir), device, args.epochs, args.seg_lr, 8,
                       seg_samples, seg_loss, tiles, True, 'segmenter')
     torch.save(segmenter.cpu(), os.path.join(args.out, 'model_bdappv_seg.pth'))
     print('weights written to {}'.format(args.out))

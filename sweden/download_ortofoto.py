@@ -11,6 +11,8 @@ Example (WGS84 bbox: west south east north):
     python3 sweden/download_ortofoto.py --bbox 17.93 59.315 17.99 59.345 \
         --year 2025 --out ~/pv-data/ortofoto --max-tiles 1
 
+Without --year, the most recent orthophoto of every tile is taken.
+
 Standard library only. Imagery licence: CC-BY-4.0, (c) Lantmäteriet.
 """
 
@@ -28,16 +30,25 @@ UA   = 'deeppvmapper-sweden'
 
 
 def search(bbox, year, max_resolution):
-    """Items intersecting bbox for a flight year, finest resolution first."""
+    """
+    Items intersecting bbox, finest resolution first: those of a flight year,
+    or without a year the most recent one of every tile.
+    """
+    span = (year, year) if year else (2006, 2100)
     query = urllib.parse.urlencode({
-        'limit': 200,
+        'limit': 500,
         'bbox': ','.join(str(v) for v in bbox),
-        'datetime': '{0}-01-01T00:00:00Z/{0}-12-31T23:59:59Z'.format(year),
+        'datetime': '{}-01-01T00:00:00Z/{}-12-31T23:59:59Z'.format(*span),
     })
     request = urllib.request.Request('{}/search?{}'.format(STAC, query), headers={'User-Agent': UA})
     with urllib.request.urlopen(request, timeout=60) as response:
         items = json.load(response)['features']
     items = [i for i in items if i['properties'].get('upplosning', 9) <= max_resolution]
+    if not year:
+        newest = {}
+        for item in sorted(items, key=lambda i: i['properties']['datetime']):
+            newest[tuple(item['properties'].get('proj:bbox') or item['bbox'])] = item
+        items = list(newest.values())
     return sorted(items, key=lambda i: (i['properties']['upplosning'], i['id']))
 
 
@@ -57,7 +68,7 @@ def download(url, path, credentials):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bbox', nargs=4, type=float, required=True, metavar=('W', 'S', 'E', 'N'))
-    parser.add_argument('--year', type=int, required=True, help='flight year')
+    parser.add_argument('--year', type=int, help='flight year (default: the most recent of every tile)')
     parser.add_argument('--out', required=True, help='output folder')
     parser.add_argument('--max-resolution', type=float, default=0.25, help='metres per pixel (default 0.25)')
     parser.add_argument('--max-tiles', type=int, default=None)

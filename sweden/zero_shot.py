@@ -123,14 +123,19 @@ def classify(model, arr, offsets, device, batch_size, threshold):
     return positives
 
 
-def segment(model, arr, offsets, device, batch_size, threshold):
-    masks = []
+def segment_scores(model, arr, offsets, device, batch_size):
+    """Segmenter output per patch, min-max scaled per batch to [0, 1] (as segmentation.py)."""
+    scores = []
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=device == 'cuda'):
         for _, inputs in batches(arr, offsets, batch_size, device):
             out = model(inputs)['out'].float()
-            out = (out - out.min()) / (out.max() - out.min() + 1e-9)   # per-batch min-max, as segmentation.py
-            masks.append((out >= threshold).squeeze(1).cpu().numpy().astype(np.uint8))
-    return np.concatenate(masks) if masks else np.zeros((0, PATCH, PATCH), np.uint8)
+            out = (out - out.min()) / (out.max() - out.min() + 1e-9)
+            scores.append(out.squeeze(1).cpu().numpy().astype(np.float16))
+    return np.concatenate(scores) if scores else np.zeros((0, PATCH, PATCH), np.float16)
+
+
+def segment(model, arr, offsets, device, batch_size, threshold):
+    return (segment_scores(model, arr, offsets, device, batch_size) >= threshold).astype(np.uint8)
 
 
 def to_polygons(masks, offsets, transform):

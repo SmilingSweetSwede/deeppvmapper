@@ -67,6 +67,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bbox', nargs=4, type=float, required=True, metavar=('W', 'S', 'E', 'N'))
     parser.add_argument('--out', required=True, help='output path prefix')
+    parser.add_argument('--pv-only', action='store_true', help='skip the buildings')
     args = parser.parse_args()
 
     w, s, e, n = args.bbox
@@ -77,6 +78,8 @@ def main():
     pv = overpass('[out:json][timeout:300];(way["generator:source"="solar"]{0};'
                   'relation["generator:source"="solar"]{0};);out geom;'.format(area))
     write(out + '_pv.geojson', pv, ('location', 'generator:output:electricity', 'start_date'))
+    if args.pv_only:
+        return
     buildings = overpass('[out:json][timeout:600];(way["building"]{0};'
                          'relation["building"]{0};);out geom;'.format(area))
     write(out + '_buildings.geojson', buildings, ('building',))

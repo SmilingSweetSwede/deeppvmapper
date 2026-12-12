@@ -10,7 +10,9 @@ extent of the processed images.
 --image / --detections can be repeated (one pair per tile). A detection and a
 reference panel match when they intersect, the reference grown by 1 m.
 
-Recall is the share of reference panels that were found. "Unmatched" counts
+Recall is the share of reference panels that were found; the area scores
+are the same in square metres, and do not depend on how detections are split
+or merged. "Unmatched" counts
 detections with no reference panel: false positives AND real panels missing
 from the reference, so 1 - precision overstates the error when the reference
 is incomplete.
@@ -43,6 +45,18 @@ def matched(items, others):
     return sum(any(item.intersects(others[i]) for i in tree.query(item)) for item in items)
 
 
+def area_scores(truth, grown, detections):
+    """
+    (recall, precision) in square metres: share of the reference area that is
+    detected, share of the detected area that lies on a grown reference panel.
+    Unlike the counts, not affected by one detection covering several panels.
+    """
+    detected, reference, tolerant = unary_union(detections), unary_union(truth), unary_union(grown)
+    recall    = reference.intersection(detected).area / max(reference.area, 1e-9)
+    precision = detected.intersection(tolerant).area / max(detected.area, 1e-9)
+    return recall, precision
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--truth', required=True, help='WGS84 GeoJSON of reference panels')
@@ -72,6 +86,9 @@ def main():
         found / max(len(truth), 1), found, len(truth)))
     print('precision        : {:.1%}  ({} of {} detections on a reference panel)'.format(
         correct / max(len(detections), 1), correct, len(detections)))
+    area_recall, area_precision = area_scores(truth, grown, detections)
+    print('area recall      : {:.1%}  (reference m2 that is detected)'.format(area_recall))
+    print('area precision   : {:.1%}  (detected m2 on a reference panel)'.format(area_precision))
     print('unmatched        : {}  (false positives + panels missing from the reference)'.format(
         len(detections) - correct))
 

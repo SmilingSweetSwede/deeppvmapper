@@ -15,7 +15,8 @@ Review detections one at a time ("panel / not a panel") in a browser.
 
     python3 sweden/review.py serve --root ~/pv-data/review --bind 127.0.0.1 --port 8766
 
-Answers are written to {root}/{deck}/labels.json as {id: 'pv' | 'not_pv' | 'unsure'}.
+Answers are written to {root}/{deck}/labels.json as {id: 'pv' | 'not_pv' | 'unsure' | 'redraw'}.
+'redraw' is a panel whose outline is wrong, left to be redrawn later ("Rita om" in the page).
 Outlines redrawn by the reviewer go to drawings.json as {id: [ring, ...]}, a
 ring being [[u, v], ...] in picture fractions (0-1, origin top left). With the
 item's `bounds` (minx, miny, maxx, maxy in `crs`): x = minx + u * (maxx - minx),
@@ -26,7 +27,8 @@ y = maxy - v * (maxy - miny).
     python sweden/review.py export --deck test --root ~/pv-data/review --out ~/pv-data/review/test
 
    writes {out}_pv.geojson (the redrawn outline when there is one, else the
-   detection), {out}_not_pv.geojson and {out}_unsure.geojson. --tile keeps
+   detection), {out}_not_pv.geojson, {out}_unsure.geojson and {out}_redraw.geojson
+   (panels still to redraw, with the detection's outline). --tile keeps
    only the items of some tiles (prefix match, repeatable).
 """
 
@@ -36,7 +38,7 @@ import os
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LABELS = ('pv', 'not_pv', 'unsure')
+LABELS = ('pv', 'not_pv', 'unsure', 'redraw')
 
 
 # ---------------------------------------------------------------- prepare

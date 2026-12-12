@@ -59,7 +59,10 @@ def area_scores(truth, grown, detections):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--truth', required=True, help='WGS84 GeoJSON of reference panels')
+    parser.add_argument('--truth', action='append', required=True,
+                        help='WGS84 GeoJSON of reference panels (repeatable)')
+    parser.add_argument('--not-pv', action='append',
+                        help='WGS84 GeoJSON of reviewed false positives: counts the detections on them')
     parser.add_argument('--image', action='append', required=True)
     parser.add_argument('--detections', action='append', required=True)
     parser.add_argument('--min-area', type=float, default=0.0, help='ignore reference panels under this area (m2)')
@@ -74,7 +77,8 @@ def main():
             extents.append(box(*src.bounds))
     extent = unary_union(extents)
 
-    truth = [t for t in read(args.truth, crs) if t.area >= args.min_area and extent.contains(t.centroid)]
+    truth = [t for path in args.truth for t in read(path, crs)
+             if t.area >= args.min_area and extent.contains(t.centroid)]
     grown = [t.buffer(args.buffer) for t in truth]
     detections = [d for path in args.detections for d in read(path, crs)]
 
@@ -89,6 +93,10 @@ def main():
     area_recall, area_precision = area_scores(truth, grown, detections)
     print('area recall      : {:.1%}  (reference m2 that is detected)'.format(area_recall))
     print('area precision   : {:.1%}  (detected m2 on a reference panel)'.format(area_precision))
+    if args.not_pv:
+        false = [f for path in args.not_pv for f in read(path, crs) if extent.contains(f.centroid)]
+        print('known false      : {} of {} reviewed false positives detected again'.format(
+            matched(false, detections), len(false)))
     print('unmatched        : {}  (false positives + panels missing from the reference)'.format(
         len(detections) - correct))
 

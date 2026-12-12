@@ -20,6 +20,14 @@ Outlines redrawn by the reviewer go to drawings.json as {id: [ring, ...]}, a
 ring being [[u, v], ...] in picture fractions (0-1, origin top left). With the
 item's `bounds` (minx, miny, maxx, maxy in `crs`): x = minx + u * (maxx - minx),
 y = maxy - v * (maxy - miny).
+
+3. Export the answers as WGS84 GeoJSON for evaluate.py and finetune.py:
+
+    python sweden/review.py export --deck test --root ~/pv-data/review --out ~/pv-data/review/test
+
+   writes {out}_pv.geojson (the redrawn outline when there is one, else the
+   detection), {out}_not_pv.geojson and {out}_unsure.geojson. --tile keeps
+   only the items of some tiles (prefix match, repeatable).
 """
 
 import argparse
@@ -88,6 +96,47 @@ def prepare(args):
     with open(os.path.join(deck, 'items.json'), 'w') as f:
         json.dump(items, f)
     print('{}: {} items'.format(deck, len(items)))
+
+
+# ----------------------------------------------------------------- export
+
+def export(args):
+    from pyproj import Transformer
+    from shapely.geometry import Polygon, mapping, shape
+    from shapely.ops import transform as shp_transform
+
+    deck = os.path.join(os.path.expanduser(args.root), args.deck)
+
+    def read(name):
+        try:
+            with open(os.path.join(deck, name)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    labels, drawings = read('labels.json'), read('drawings.json')
+    features = {label: [] for label in LABELS}
+    with open(os.path.join(deck, 'items.json')) as f:
+        items = json.load(f)
+    for item in items:
+        label = labels.get(item['id'])
+        if not label or (args.tile and not any(item['tile'].startswith(t) for t in args.tile)):
+            continue
+        geometries = [shape(item['geometry'])]
+        if item['id'] in drawings:
+            minx, miny, maxx, maxy = item['bounds']
+            to_wgs84 = Transformer.from_crs(item['crs'], 'EPSG:4326', always_xy=True).transform
+            rings = [[(minx + u * (maxx - minx), maxy - v * (maxy - miny)) for u, v in ring]
+                     for ring in drawings[item['id']]]
+            geometries = [shp_transform(to_wgs84, Polygon(ring).buffer(0)) for ring in rings]
+        features[label] += [{'type': 'Feature', 'geometry': mapping(g),
+                             'properties': {'id': item['id'], 'redrawn': item['id'] in drawings}}
+                            for g in geometries if not g.is_empty]
+    out = os.path.expanduser(args.out)
+    for label, rows in features.items():
+        with open('{}_{}.geojson'.format(out, label), 'w') as f:
+            json.dump({'type': 'FeatureCollection', 'features': rows}, f)
+        print('{}_{}.geojson: {} polygons'.format(out, label, len(rows)))
 
 
 # ------------------------------------------------------------------ serve
@@ -215,6 +264,13 @@ def main():
     p.add_argument('--simplify', type=float, default=0.5, help='straighten the outlines (m), 0 to keep them')
     p.add_argument('--seed', type=int, default=1)
     p.set_defaults(run=prepare)
+
+    p = commands.add_parser('export')
+    p.add_argument('--deck', required=True)
+    p.add_argument('--root', required=True)
+    p.add_argument('--out', required=True, help='output path prefix')
+    p.add_argument('--tile', action='append', help='only items of tiles starting with this (repeatable)')
+    p.set_defaults(run=export)
 
     p = commands.add_parser('serve')
     p.add_argument('--root', required=True)

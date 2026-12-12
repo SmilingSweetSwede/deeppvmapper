@@ -12,7 +12,9 @@ Labels, per 299 px patch at 20 cm (a regular grid plus a grid shifted by half
 a patch):
     positive   at least --min-pixels reference panel pixels
     negative   no reference panel pixel
-    ignored    anything else, and "negative" patches the starting classifier
+    negative   also any patch a reviewer marked "not a panel" (--not-pv), kept
+               as a hard negative whatever its score
+    ignored    patches a reviewer could not decide on (--unsure), anything else, and "negative" patches the starting classifier
                scores at --ignore-score or more: the reference is incomplete,
                and those are mostly real panels nobody mapped.
 
@@ -48,9 +50,15 @@ import zero_shot as zs
 PATCH = zs.PATCH
 
 
-def load_tiles(paths, truth_path, merge_m):
+def read_all(paths, crs):
+    return [g for path in paths or [] for g in zs.read_geojson(path, crs)]
+
+
+def load_tiles(paths, truth_paths, merge_m, not_pv_paths=None, unsure_paths=None):
     """
-    [(image (3,H,W) uint8, reference mask (H,W) uint8)] for every tile.
+    [(image (3,H,W) uint8, reference mask (H,W) uint8, review mask (H,W) uint8)]
+    for every tile. Review mask: 1 where a reviewer said "not a panel", 2 where
+    the reviewer could not tell.
 
     Reference polygons closer than 2 * merge_m are merged into one array
     (OpenStreetMap outlines each row of modules; the models are trained on
@@ -60,7 +68,8 @@ def load_tiles(paths, truth_path, merge_m):
     for path in paths:
         arr, transform, crs = zs.load_image(path)
         if truth is None:
-            truth = zs.read_geojson(truth_path, crs)
+            truth = read_all(truth_paths, crs)
+            reviewed = [(g, 1) for g in read_all(not_pv_paths, crs)] + [(g, 2) for g in read_all(unsure_paths, crs)]
         extent = box(*zs.image_bounds(arr, transform))
         near   = [t.buffer(merge_m) for t in truth if t.intersects(extent)]
         merged = unary_union(near).buffer(-merge_m) if near else None
@@ -68,7 +77,10 @@ def load_tiles(paths, truth_path, merge_m):
         mask = rasterio.features.rasterize(shapes, out_shape=arr.shape[1:], transform=transform,
                                            dtype='uint8') if shapes else np.zeros(arr.shape[1:], np.uint8)
         print('  {} reference panels'.format(len(near)))
-        tiles.append((arr, mask))
+        marks  = [(g, v) for g, v in reviewed if g.intersects(extent)]
+        review = rasterio.features.rasterize(marks, out_shape=arr.shape[1:], transform=transform,
+                                             dtype='uint8') if marks else None
+        tiles.append((arr, mask, review))
     return tiles
 
 
@@ -81,7 +93,7 @@ def label_patches(tiles, classifier, device, min_pixels, ignore_score, old, old_
     old_min_score or more, the panel may not have been installed yet.
     """
     positives, negatives = [], []
-    for t, (arr, mask) in enumerate(tiles):
+    for t, (arr, mask, review) in enumerate(tiles):
         height, width = mask.shape
         offsets  = zs.patch_offsets(width, height)
         offsets += [(x + PATCH // 2, y + PATCH // 2) for x, y in offsets
@@ -89,7 +101,12 @@ def label_patches(tiles, classifier, device, min_pixels, ignore_score, old, old_
         scored = zs.classify(classifier, arr, offsets, device, 256, 0.0)
         for (x, y), score in scored:
             pixels = int(mask[y:y + PATCH, x:x + PATCH].sum())
-            if pixels >= min_pixels:
+            marks  = review[y:y + PATCH, x:x + PATCH] if review is not None else None
+            if marks is not None and pixels == 0 and (marks == 1).any():
+                negatives.append((t, x, y, 1.0))     # confirmed false positive: always a hard negative
+            elif marks is not None and pixels < min_pixels and (marks == 2).any():
+                continue
+            elif pixels >= min_pixels:
                 if t not in old or score >= old_min_score:
                     positives.append((t, x, y, score))
             elif pixels == 0 and score < ignore_score:
@@ -139,7 +156,10 @@ def train(model, device, epochs, lr, batch_size, epoch_samples, step_loss, tiles
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--image', action='append', required=True, help='training orthophoto (repeatable)')
-    parser.add_argument('--truth', required=True, help='WGS84 GeoJSON of reference panels')
+    parser.add_argument('--truth', action='append', required=True,
+                        help='WGS84 GeoJSON of reference panels (repeatable)')
+    parser.add_argument('--not-pv', action='append', help='WGS84 GeoJSON of reviewed false positives (repeatable)')
+    parser.add_argument('--unsure', action='append', help='WGS84 GeoJSON of areas to leave out (repeatable)')
     parser.add_argument('--out', required=True, help='folder for the fine-tuned weights')
     parser.add_argument('--old-image', action='append', default=[],
                         help='training orthophoto older than the reference (repeatable)')
@@ -159,7 +179,7 @@ def main():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     os.makedirs(args.out, exist_ok=True)
 
-    tiles = load_tiles(args.image + args.old_image, args.truth, args.merge)
+    tiles = load_tiles(args.image + args.old_image, args.truth, args.merge, args.not_pv, args.unsure)
     old   = set(range(len(args.image), len(tiles)))
     classifier = zs.load_model('model_bdappv_cls', device, args.start_dir)
     positives, negatives = label_patches(tiles, classifier, device, args.min_pixels, args.ignore_score,

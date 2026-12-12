@@ -6,10 +6,16 @@ orthophoto (GeoTIFF), without the IGN-specific parts of the pipeline.
 
 Same models, patch grid, normalisation and thresholds as steps 1 and 2 of the
 pipeline (detection.py, segmentation.py). The image is resampled to the
-20 cm ground resolution the models were trained on. No roof characterisation,
-no building / solar farm filter.
+20 cm ground resolution the models were trained on. No roof characterisation.
 
-    python sweden/zero_shot.py --image tile.tif --out out/
+    python sweden/zero_shot.py --image tile.tif --out out/ \
+        --buildings buildings.geojson --min-area 8
+
+--buildings keeps a detection only when at least half of its area lies on a
+building grown by 1 m (building_buffer_m / building_min_overlap of config.yml).
+--min-area drops the small ones (the pipeline's kwp_min of 1 kWp is ~8 m2).
+--model-dir reads model_bdappv_{cls,seg}.pth from a folder (fine-tuned
+weights) instead of the Hugging Face Hub.
 
 Outputs, named after the image:
     arrays_{name}.geojson    detected panels (WGS84), with area_m2
@@ -34,6 +40,7 @@ from rasterio.enums import Resampling
 from shapely.geometry import box, mapping, shape
 from shapely.ops import transform as shp_transform
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 from torch.nn import functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'src'))
@@ -58,6 +65,13 @@ def load_image(path):
         return arr, transform, src.crs
 
 
+def image_bounds(arr, transform):
+    """(minx, miny, maxx, maxy) of the image in its CRS."""
+    x0, y0 = transform * (0, 0)
+    x1, y1 = transform * (arr.shape[2], arr.shape[1])
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
 def patch_offsets(width, height):
     """Top-left corner of every patch: 299 px grid, last row / column clamped (as detection.py)."""
     xs = [min(x, width - PATCH) for x in range(0, width, PATCH)]
@@ -65,9 +79,30 @@ def patch_offsets(width, height):
     return [(x, y) for y in ys for x in xs]
 
 
-def load_model(name, device):
-    model = torch.load(weights_path({}, name), map_location='cpu', weights_only=False)
+def load_model(name, device, model_dir=None):
+    configuration = {'local_model': True, 'model_dir': model_dir} if model_dir else {}
+    model = torch.load(weights_path(configuration, name), map_location='cpu', weights_only=False)
     return model.to(device).eval()
+
+
+def read_geojson(path, crs):
+    """Valid polygons of a WGS84 GeoJSON file, in the image CRS."""
+    from_wgs84 = Transformer.from_crs('EPSG:4326', crs, always_xy=True).transform
+    with open(path) as f:
+        features = json.load(f)['features']
+    geometries = [shp_transform(from_wgs84, shape(f['geometry'])).buffer(0) for f in features]
+    return [g for g in geometries if not g.is_empty]
+
+
+def on_buildings(polygons, buildings, buffer_m=1.0, min_overlap=0.5):
+    """True where at least min_overlap of the polygon lies on buildings grown by buffer_m."""
+    tree = STRtree(buildings)
+    flags = []
+    for polygon in polygons:
+        near = [buildings[i].buffer(buffer_m) for i in tree.query(polygon.buffer(buffer_m))]
+        covered = polygon.intersection(unary_union(near)).area if near else 0.0
+        flags.append(covered >= min_overlap * polygon.area)
+    return flags
 
 
 def batches(arr, offsets, size, device):
@@ -145,6 +180,9 @@ def main():
     parser.add_argument('--seg-threshold', type=float, default=0.46)
     parser.add_argument('--cls-batch-size', type=int, default=256)
     parser.add_argument('--seg-batch-size', type=int, default=64)
+    parser.add_argument('--model-dir', help='folder with model_bdappv_{cls,seg}.pth (default: Hugging Face Hub)')
+    parser.add_argument('--buildings', help='WGS84 GeoJSON of building footprints: drop detections off buildings')
+    parser.add_argument('--min-area', type=float, default=0.0, help='drop detections under this area (m2)')
     args = parser.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -157,18 +195,24 @@ def main():
     print('device={}, {} patches, image loaded in {:.0f} s'.format(device, len(offsets), time.perf_counter() - t0))
 
     t0 = time.perf_counter()
-    positives = classify(load_model('model_bdappv_cls', device), arr, offsets, device,
+    positives = classify(load_model('model_bdappv_cls', device, args.model_dir), arr, offsets, device,
                          args.cls_batch_size, args.cls_threshold)
     print('classification: {} positive patches of {} in {:.0f} s'.format(
         len(positives), len(offsets), time.perf_counter() - t0))
 
     t0 = time.perf_counter()
     pos_offsets = [xy for xy, _ in positives]
-    masks    = segment(load_model('model_bdappv_seg', device), arr, pos_offsets, device,
+    masks    = segment(load_model('model_bdappv_seg', device, args.model_dir), arr, pos_offsets, device,
                        args.seg_batch_size, args.seg_threshold)
     polygons = to_polygons(masks, pos_offsets, transform)
     print('segmentation: {} polygons, {:.0f} m2 in total, in {:.0f} s'.format(
         len(polygons), sum(p.area for p in polygons), time.perf_counter() - t0))
+
+    polygons = [p for p in polygons if p.area >= args.min_area]
+    if args.buildings:
+        buildings = [b for b in read_geojson(args.buildings, crs) if b.intersects(box(*image_bounds(arr, transform)))]
+        polygons  = [p for p, keep in zip(polygons, on_buildings(polygons, buildings)) if keep]
+    print('kept after filters: {} polygons, {:.0f} m2'.format(len(polygons), sum(p.area for p in polygons)))
 
     write_geojson(os.path.join(args.out, 'arrays_{}.geojson'.format(name)), polygons,
                   [{'area_m2': round(p.area, 1)} for p in polygons], crs)

@@ -14,6 +14,7 @@ pipeline (detection.py, segmentation.py). The image is resampled to the
 --buildings keeps a detection only when at least half of its area lies on a
 building grown by 1 m (building_buffer_m / building_min_overlap of config.yml).
 --min-area drops the small ones (the pipeline's kwp_min of 1 kWp is ~8 m2).
+--simplify straightens the outlines (the raw ones follow the 20 cm pixels).
 --model-dir reads model_bdappv_{cls,seg}.pth from a folder (fine-tuned
 weights) instead of the Hugging Face Hub.
 
@@ -151,6 +152,14 @@ def to_polygons(masks, offsets, transform):
     return list(merged.geoms) if hasattr(merged, 'geoms') else [merged]
 
 
+def straighten(polygons, tolerance):
+    """Douglas-Peucker outlines: straight edges that stay within tolerance (m) of the pixel outline."""
+    if not tolerance:
+        return polygons
+    simplified = [p.simplify(tolerance).buffer(0) for p in polygons]
+    return [p for p in simplified if not p.is_empty]
+
+
 def write_geojson(path, geometries, properties, crs):
     to_wgs84 = Transformer.from_crs(crs, 'EPSG:4326', always_xy=True).transform
     features = [{'type': 'Feature', 'properties': p, 'geometry': mapping(shp_transform(to_wgs84, g))}
@@ -188,6 +197,8 @@ def main():
     parser.add_argument('--model-dir', help='folder with model_bdappv_{cls,seg}.pth (default: Hugging Face Hub)')
     parser.add_argument('--buildings', help='WGS84 GeoJSON of building footprints: drop detections off buildings')
     parser.add_argument('--min-area', type=float, default=0.0, help='drop detections under this area (m2)')
+    parser.add_argument('--simplify', type=float, default=0.5,
+                        help='straighten outlines, largest deviation in m (0: keep the pixel outlines)')
     args = parser.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -213,6 +224,7 @@ def main():
     print('segmentation: {} polygons, {:.0f} m2 in total, in {:.0f} s'.format(
         len(polygons), sum(p.area for p in polygons), time.perf_counter() - t0))
 
+    polygons = straighten(polygons, args.simplify)
     polygons = [p for p in polygons if p.area >= args.min_area]
     if args.buildings:
         buildings = [b for b in read_geojson(args.buildings, crs) if b.intersects(box(*image_bounds(arr, transform)))]

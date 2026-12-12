@@ -16,6 +16,10 @@ Review detections one at a time ("panel / not a panel") in a browser.
     python3 sweden/review.py serve --root ~/pv-data/review --bind 127.0.0.1 --port 8766
 
 Answers are written to {root}/{deck}/labels.json as {id: 'pv' | 'not_pv' | 'unsure'}.
+Outlines redrawn by the reviewer go to drawings.json as {id: [ring, ...]}, a
+ring being [[u, v], ...] in picture fractions (0-1, origin top left). With the
+item's `bounds` (minx, miny, maxx, maxy in `crs`): x = minx + u * (maxx - minx),
+y = maxy - v * (maxy - miny).
 """
 
 import argparse
@@ -53,6 +57,7 @@ def prepare(args):
             truth = [t.buffer(1.0) for t in zs.read_geojson(args.truth, src.crs)] if args.truth else []
             tree  = STRtree(truth) if truth else None
             for n, polygon in enumerate(zs.read_geojson(detections, src.crs)):
+                polygon = (zs.straighten([polygon], args.simplify) or [polygon])[0]
                 if tree is not None and any(polygon.intersects(truth[i]) for i in tree.query(polygon)):
                     continue
                 minx, miny, maxx, maxy = polygon.bounds
@@ -74,7 +79,8 @@ def prepare(args):
                 cv2.imwrite(os.path.join(deck, 'img', item + '_a.jpg'), outlined, [cv2.IMWRITE_JPEG_QUALITY, 88])
                 cv2.imwrite(os.path.join(deck, 'img', item + '_b.jpg'), plain, [cv2.IMWRITE_JPEG_QUALITY, 88])
                 items.append({'id': item, 'tile': tile, 'area_m2': round(polygon.area, 1),
-                              'side_m': round(side, 1),
+                              'side_m': round(side, 1), 'crs': str(src.crs),
+                              'bounds': [round(v, 2) for v in bounds],
                               'geometry': mapping(shp_transform(to_wgs84, polygon))})
         print('{}: {} items so far'.format(tile, len(items)), flush=True)
 
@@ -97,12 +103,31 @@ def serve(args):
         path = os.path.join(root, name)
         return path if os.path.isfile(os.path.join(path, 'items.json')) else None
 
-    def read_labels(path):
+    def read(path, name):
         try:
-            with open(os.path.join(path, 'labels.json')) as f:
+            with open(os.path.join(path, name)) as f:
                 return json.load(f)
         except FileNotFoundError:
             return {}
+
+    def read_labels(path):
+        return read(path, 'labels.json')
+
+    def write(path, name, value):
+        partial = os.path.join(path, name + '.part')
+        with open(partial, 'w') as f:
+            json.dump(value, f)
+        os.replace(partial, os.path.join(path, name))
+
+    def valid_rings(rings):
+        """[[[u, v], ...], ...] with u, v numbers in [0, 1], at least 3 points per ring."""
+        try:
+            return (isinstance(rings, list) and 0 < len(rings) <= 50 and
+                    all(isinstance(ring, list) and 3 <= len(ring) <= 500 and
+                        all(len(point) == 2 and all(0 <= float(v) <= 1 for v in point) for point in ring)
+                        for ring in rings))
+        except (TypeError, ValueError):
+            return False
 
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -141,7 +166,9 @@ def serve(args):
                 self.send_json(decks)
             elif path == '/api/labels':
                 folder = deck_dir(query.partition('deck=')[2])
-                self.send_json(read_labels(folder) if folder else {}, 200 if folder else 404)
+                if not folder:
+                    return self.send_json({}, 404)
+                self.send_json({'labels': read_labels(folder), 'drawings': read(folder, 'drawings.json')})
             else:
                 super().do_GET()
 
@@ -153,17 +180,19 @@ def serve(args):
                 folder, item, label = deck_dir(data['deck']), str(data['id']), data['label']
             except (ValueError, KeyError, TypeError):
                 return self.send_json({'error': 'bad request'}, 400)
-            if not folder or label not in LABELS + (None,):
+            rings = data.get('polygons')
+            if not folder or label not in LABELS + (None,) or (rings is not None and not valid_rings(rings)):
                 return self.send_json({'error': 'bad request'}, 400)
-            labels = read_labels(folder)
+            labels, drawings = read_labels(folder), read(folder, 'drawings.json')
+            drawings.pop(item, None)
             if label is None:
                 labels.pop(item, None)          # undo
             else:
                 labels[item] = label
-            partial = os.path.join(folder, 'labels.json.part')
-            with open(partial, 'w') as f:
-                json.dump(labels, f)
-            os.replace(partial, os.path.join(folder, 'labels.json'))
+                if rings:
+                    drawings[item] = rings
+            write(folder, 'drawings.json', drawings)
+            write(folder, 'labels.json', labels)
             self.send_json({'done': len(labels)})
 
     print('http://{}:{}/'.format(args.bind, args.port), flush=True)
@@ -183,6 +212,7 @@ def main():
     p.add_argument('--margin', type=float, default=12.0, help='context around the detection (m)')
     p.add_argument('--min-side', type=float, default=45.0, help='smallest picture side (m)')
     p.add_argument('--size', type=int, default=640, help='picture size (px)')
+    p.add_argument('--simplify', type=float, default=0.5, help='straighten the outlines (m), 0 to keep them')
     p.add_argument('--seed', type=int, default=1)
     p.set_defaults(run=prepare)
 

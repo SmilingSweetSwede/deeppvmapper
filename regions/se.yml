@@ -1,0 +1,62 @@
+# Region profile: Sweden (Lantmäteriet orthophotos) + OSM.
+#
+# Not validated end to end yet: see docs/country-agnostic.md.
+
+name        : se
+description : Sweden, Lantmäteriet (Ortofoto, STAC with login) + OSM
+
+crs : 3006                        # SWEREF 99 TM
+
+# A zone is a county (län), by its NUTS-3 code: SE110 Stockholm, SE121 Uppsala,
+# SE224 Skåne, SE232 Västra Götaland...
+zone :
+  label     : county
+  normalize : upper
+  polygons  : {source: nuts3, prefix: SE}
+
+# Lantmäteriet Ortofoto: 0.16 m, 2.5 km GeoTIFF tiles (15 625 px), 4 bands
+# (R, G, B, near infrared), CC BY 4.0 "© Lantmäteriet". The STAC catalogue
+# (https://api.lantmateriet.se/stac-bild/v1) is open, but the image files need
+# a Lantmäteriet account (HTTP Basic), which the `stac` download kind does
+# not send: the tiles are downloaded beforehand (sweden/download_ortofoto.py)
+# into source_images_dir.
+#
+# Tested on two Malmö tiles (SE224, 2026) resampled to 0.20 m, the GSD the
+# models were trained at, and to R, G, B only:
+#   gdalwarp -tr 0.2 0.2 -r bilinear in.tif tmp.tif
+#   gdal_translate -b 1 -b 2 -b 3 -co TILED=YES -co COMPRESS=DEFLATE tmp.tif out.tif
+imagery :
+  gsd        : 0.16               # native GSD (m), declared
+  tile_index : raster-folder
+  bands      : [1, 2, 3]          # R, G, B; band 4 (near infrared) unused
+  download :
+    kind : none
+
+# No pypvroof surface model covers Sweden yet: no measured tilt, so every
+# installation gets default_tilt (a typical Swedish pitched roof).
+dsm :
+  primary      : none
+  fallback     : none
+  date_column  : null
+  default_tilt : 27
+
+osm :
+  extract : europe/sweden
+
+# Reference layers from OSM only. Lantmäteriet's Byggnad (buildings) would
+# be the national equivalent of the BD TOPO, but needs its own order.
+layers :
+  buildings :
+    - kind : osm
+      tags : {building: '*'}
+      not_tags : {building: ['no']}
+  parkings :
+    - kind : osm
+      tags : {amenity: parking}
+  solar_farms :            # ground-mounted plants (filtered out)
+    - kind : osm
+      tags : {power: plant, 'plant:source': solar}
+      not_tags : {location: [roof, rooftop]}
+  rooftop_plants :
+    - kind : osm
+      tags : {power: plant, 'plant:source': solar, location: [roof, rooftop]}

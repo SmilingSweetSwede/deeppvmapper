@@ -48,10 +48,7 @@ let detections, marks = { detections: {}, missed: {}, points: {} }, drawing = fa
 
 const map = new maplibregl.Map({
   container: 'map', center: [13.0, 55.6], zoom: 14, maxZoom: 21, doubleClickZoom: false,
-  style: { version: 8, sources: {
-    orto: { type: 'raster', tiles: [`maps/${name}/tiles/{z}/{x}/{y}.webp`], tileSize: 256, minzoom: 12, maxzoom: 19,
-            attribution: 'Ortofoto © Lantmäteriet (CC BY 4.0) · Detektion: DeepPVMapper' } },
-    layers: [{ id: 'orto', type: 'raster', source: 'orto' }] }
+  style: { version: 8, sources: {}, layers: [] }
 });
 map.addControl(new maplibregl.NavigationControl());
 map.addControl(new maplibregl.ScaleControl());
@@ -126,6 +123,11 @@ async function markDetection(id, label) {
 map.on('load', async () => {
   const [det, saved] = await Promise.all([fetch(`maps/${name}/detections.geojson`).then(r => r.json()),
                                           fetch(`api/map?name=${encodeURIComponent(name)}`).then(r => r.json())]);
+  (saved.tiles || ['tiles']).forEach((t, i) => {
+    map.addSource(t, { type: 'raster', tiles: [`maps/${name}/${t}/{z}/{x}/{y}.webp`], tileSize: 256, minzoom: 12,
+                       maxzoom: 19, attribution: i ? '' : 'Ortofoto © Lantmäteriet (CC BY 4.0) · Detektion: DeepPVMapper' });
+    map.addLayer({ id: t, type: 'raster', source: t });
+  });
   detections = det; marks = { detections: {}, missed: {}, points: {}, ...saved.marks }; $('title').textContent = saved.title || name;
   const empty = { type: 'FeatureCollection', features: [] };
   map.addSource('det', { type: 'geojson', data: empty });

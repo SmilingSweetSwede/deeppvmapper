@@ -132,10 +132,12 @@ def make_map(args):
                                                 'area_m2': round(float(props.get('area_m2', 0)), 1)}})
     with open(os.path.join(folder, 'detections.geojson'), 'w') as f:
         json.dump({'type': 'FeatureCollection', 'features': features}, f)
-    tiles = os.path.join(folder, 'tiles')
-    if os.path.islink(tiles):
-        os.remove(tiles)
-    os.symlink(os.path.relpath(os.path.abspath(os.path.expanduser(args.tiles)), folder), tiles)
+    for old in os.listdir(folder):
+        if old.startswith('tiles') and os.path.islink(os.path.join(folder, old)):
+            os.remove(os.path.join(folder, old))
+    for n, source in enumerate(args.tiles):
+        os.symlink(os.path.relpath(os.path.abspath(os.path.expanduser(source)), folder),
+                   os.path.join(folder, 'tiles' if n == 0 else 'tiles{}'.format(n)))
     with open(os.path.join(folder, 'title.txt'), 'w') as f:
         f.write(args.title or args.name)
     print('{}: {} detections'.format(folder, len(features)))
@@ -310,7 +312,9 @@ def serve(args):
                         title = f.read().strip()
                 except FileNotFoundError:
                     title = ''
-                self.send_json({'marks': marks, 'title': title})
+                tiles = sorted((n for n in os.listdir(folder) if re.fullmatch(r'tiles\d*', n)),
+                               key=lambda n: int(n[5:] or 0))
+                self.send_json({'marks': marks, 'title': title, 'tiles': tiles})
             elif path == '/api/labels':
                 folder = deck_dir(query.partition('deck=')[2])
                 if not folder:
@@ -405,7 +409,8 @@ def main():
     p.add_argument('--name', required=True, help='map name (letters, digits, - and _)')
     p.add_argument('--root', required=True)
     p.add_argument('--detections', action='append', required=True, help='WGS84 GeoJSON (repeatable)')
-    p.add_argument('--tiles', required=True, help='folder of {z}/{x}/{y}.webp orthophoto tiles')
+    p.add_argument('--tiles', action='append', required=True,
+                   help='folder of {z}/{x}/{y}.webp orthophoto tiles (repeatable: one per area)')
     p.add_argument('--title')
     p.set_defaults(run=make_map)
 

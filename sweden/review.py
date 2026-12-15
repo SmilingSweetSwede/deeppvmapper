@@ -30,6 +30,20 @@ y = maxy - v * (maxy - miny).
    detection), {out}_not_pv.geojson, {out}_unsure.geojson and {out}_redraw.geojson
    (panels still to redraw, with the detection's outline). --tile keeps
    only the items of some tiles (prefix match, repeatable).
+
+4. A map to mark errors on (false detections, missed panels):
+
+    python sweden/review.py map --name malmo --root ~/pv-data/review \
+        --detections out/arrays_tile.geojson --tiles ~/pv-data/viewer/malmo/tiles
+
+   then open http://host:port/map?name=malmo. Marks go to
+   {root}/maps/{name}/marks.json as {"detections": {id: 'pv' | 'not_pv'},
+   "missed": {id: [[lon, lat], ...]}}.
+
+    python sweden/review.py map-export --name malmo --root ~/pv-data/review --out ~/pv-data/review/malmo_map
+
+   writes {out}_not_pv.geojson (detections marked wrong), {out}_pv.geojson
+   (detections marked right) and {out}_missed.geojson (panels drawn in).
 """
 
 import argparse
@@ -98,6 +112,54 @@ def prepare(args):
     with open(os.path.join(deck, 'items.json'), 'w') as f:
         json.dump(items, f)
     print('{}: {} items'.format(deck, len(items)))
+
+
+# -------------------------------------------------------------------- map
+
+def make_map(args):
+    folder = os.path.join(os.path.expanduser(args.root), 'maps', args.name)
+    os.makedirs(folder, exist_ok=True)
+    features = []
+    for path in args.detections:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        with open(os.path.expanduser(path)) as f:
+            for n, feature in enumerate(json.load(f)['features']):
+                props = feature.get('properties') or {}
+                features.append({'type': 'Feature', 'geometry': feature['geometry'],
+                                 'properties': {'id': '{}_{}'.format(stem, n),
+                                                'area_m2': round(float(props.get('area_m2', 0)), 1)}})
+    with open(os.path.join(folder, 'detections.geojson'), 'w') as f:
+        json.dump({'type': 'FeatureCollection', 'features': features}, f)
+    tiles = os.path.join(folder, 'tiles')
+    if os.path.islink(tiles):
+        os.remove(tiles)
+    os.symlink(os.path.relpath(os.path.abspath(os.path.expanduser(args.tiles)), folder), tiles)
+    with open(os.path.join(folder, 'title.txt'), 'w') as f:
+        f.write(args.title or args.name)
+    print('{}: {} detections'.format(folder, len(features)))
+
+
+def map_export(args):
+    folder = os.path.join(os.path.expanduser(args.root), 'maps', args.name)
+    with open(os.path.join(folder, 'detections.geojson')) as f:
+        detections = {d['properties']['id']: d for d in json.load(f)['features']}
+    try:
+        with open(os.path.join(folder, 'marks.json')) as f:
+            marks = json.load(f)
+    except FileNotFoundError:
+        marks = {'detections': {}, 'missed': {}}
+    out = {'pv': [], 'not_pv': [], 'missed': []}
+    for item, label in marks['detections'].items():
+        if item in detections:
+            out[label].append(detections[item])
+    out['missed'] = [{'type': 'Feature', 'properties': {'id': item},
+                      'geometry': {'type': 'Polygon', 'coordinates': [ring + ring[:1]]}}
+                     for item, ring in marks['missed'].items()]
+    prefix = os.path.expanduser(args.out)
+    for label, rows in out.items():
+        with open('{}_{}.geojson'.format(prefix, label), 'w') as f:
+            json.dump({'type': 'FeatureCollection', 'features': rows}, f)
+        print('{}_{}.geojson: {} polygons'.format(prefix, label, len(rows)))
 
 
 # ----------------------------------------------------------------- export
@@ -170,6 +232,21 @@ def serve(args):
             json.dump(value, f)
         os.replace(partial, os.path.join(path, name))
 
+    def map_dir(name):
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', name or ''):
+            return None
+        path = os.path.join(root, 'maps', name)
+        return path if os.path.isfile(os.path.join(path, 'detections.geojson')) else None
+
+    def valid_lonlat_ring(ring):
+        """[[lon, lat], ...], 3-500 points, inside Sweden's bounding box."""
+        try:
+            return (isinstance(ring, list) and 3 <= len(ring) <= 500 and
+                    all(isinstance(p, list) and len(p) == 2 and 10 <= float(p[0]) <= 25 and
+                        55 <= float(p[1]) <= 70 for p in ring))
+        except (TypeError, ValueError):
+            return False
+
     def valid_rings(rings):
         """[[[u, v], ...], ...] with u, v numbers in [0, 1], at least 3 points per ring."""
         try:
@@ -198,8 +275,9 @@ def serve(args):
 
         def do_GET(self):
             path, _, query = self.path.partition('?')
-            if path == '/':
-                with open(os.path.join(HERE, 'review.html'), 'rb') as f:
+            if path in ('/', '/map'):
+                page = 'review.html' if path == '/' else 'review_map.html'
+                with open(os.path.join(HERE, page), 'rb') as f:
                     body = f.read()
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -215,6 +293,18 @@ def serve(args):
                             decks.append({'name': name, 'items': len(json.load(f)),
                                           'done': len(read_labels(folder))})
                 self.send_json(decks)
+            elif path == '/api/map':
+                from urllib.parse import parse_qs
+                folder = map_dir(parse_qs(query).get('name', [''])[0])
+                if not folder:
+                    return self.send_json({}, 404)
+                marks = read(folder, 'marks.json') or {'detections': {}, 'missed': {}}
+                try:
+                    with open(os.path.join(folder, 'title.txt')) as f:
+                        title = f.read().strip()
+                except FileNotFoundError:
+                    title = ''
+                self.send_json({'marks': marks, 'title': title})
             elif path == '/api/labels':
                 folder = deck_dir(query.partition('deck=')[2])
                 if not folder:
@@ -223,7 +313,32 @@ def serve(args):
             else:
                 super().do_GET()
 
+        def post_map(self, data):
+            folder = map_dir(data.get('name'))
+            item, kind = str(data.get('id', '')), data.get('kind')
+            if not folder or not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', item):
+                return self.send_json({'error': 'bad request'}, 400)
+            marks = read(folder, 'marks.json') or {'detections': {}, 'missed': {}}
+            if kind == 'detection' and data.get('label') in ('pv', 'not_pv', None):
+                marks['detections'].pop(item, None)
+                if data['label']:
+                    marks['detections'][item] = data['label']
+            elif kind == 'missed' and (data.get('ring') is None or valid_lonlat_ring(data['ring'])):
+                marks['missed'].pop(item, None)
+                if data['ring']:
+                    marks['missed'][item] = [[float(x), float(y)] for x, y in data['ring']]
+            else:
+                return self.send_json({'error': 'bad request'}, 400)
+            write(folder, 'marks.json', marks)
+            self.send_json({'ok': True})
+
         def do_POST(self):
+            if self.path == '/api/map':
+                try:
+                    data = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+                except (ValueError, TypeError):
+                    return self.send_json({'error': 'bad request'}, 400)
+                return self.post_map(data if isinstance(data, dict) else {})
             if self.path != '/api/label':
                 return self.send_json({'error': 'not found'}, 404)
             try:
@@ -273,6 +388,20 @@ def main():
     p.add_argument('--out', required=True, help='output path prefix')
     p.add_argument('--tile', action='append', help='only items of tiles starting with this (repeatable)')
     p.set_defaults(run=export)
+
+    p = commands.add_parser('map')
+    p.add_argument('--name', required=True, help='map name (letters, digits, - and _)')
+    p.add_argument('--root', required=True)
+    p.add_argument('--detections', action='append', required=True, help='WGS84 GeoJSON (repeatable)')
+    p.add_argument('--tiles', required=True, help='folder of {z}/{x}/{y}.webp orthophoto tiles')
+    p.add_argument('--title')
+    p.set_defaults(run=make_map)
+
+    p = commands.add_parser('map-export')
+    p.add_argument('--name', required=True)
+    p.add_argument('--root', required=True)
+    p.add_argument('--out', required=True, help='output path prefix')
+    p.set_defaults(run=map_export)
 
     p = commands.add_parser('serve')
     p.add_argument('--root', required=True)

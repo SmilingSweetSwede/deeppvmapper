@@ -31,7 +31,8 @@
   <span class="sw" style="border-color:#ffd400"></span>Modellens träff<br>
   <span class="sw" style="border-color:#ff2a2a;background:#ff2a2a55"></span>Fel: inte solcell<br>
   <span class="sw" style="border-color:#2aff6a"></span>Rätt: solcell<br>
-  <span class="sw" style="border-color:#4aa3ff;background:#4aa3ff55"></span>Solcell som modellen missat<br>
+  <span class="sw" style="border-color:#4aa3ff;background:#4aa3ff;border-radius:50%"></span>Missad solcell (klick på tom plats)<br>
+  <span class="sw" style="border-color:#4aa3ff;background:#4aa3ff55"></span>Missad solcell, inritad<br>
   <span id="count"></span>
   <button id="drawbtn">Rita in missad solcell (R)</button>
   <div id="drawbar">
@@ -42,7 +43,8 @@
 <script>
 const $ = id => document.getElementById(id);
 const name = new URLSearchParams(location.search).get('name') || '';
-let detections, marks = { detections: {}, missed: {} }, drawing = false, points = [];
+let popupOpen = false;
+let detections, marks = { detections: {}, missed: {}, points: {} }, drawing = false, points = [];
 
 const map = new maplibregl.Map({
   container: 'map', center: [13.0, 55.6], zoom: 14, maxZoom: 21, doubleClickZoom: false,
@@ -69,9 +71,11 @@ function refresh() {
   detections.features.forEach(f => f.properties.mark = marks.detections[f.properties.id] || '');
   map.getSource('det').setData(detections);
   map.getSource('missed').setData({ type: 'FeatureCollection', features: missedFeatures() });
+  map.getSource('points').setData({ type: 'FeatureCollection', features: Object.entries(marks.points).map(([id, p]) =>
+    ({ type: 'Feature', properties: { pid: id }, geometry: { type: 'Point', coordinates: p } })) });
   const v = Object.values(marks.detections);
   $('count').textContent = `${detections.features.length} träffar · ${v.filter(x => x === 'not_pv').length} fel · ` +
-    `${v.filter(x => x === 'pv').length} rätt · ${Object.keys(marks.missed).length} missade`;
+    `${v.filter(x => x === 'pv').length} rätt · ${Object.keys(marks.missed).length + Object.keys(marks.points).length} missade`;
 }
 
 function renderDraft() {
@@ -86,7 +90,7 @@ function setDrawing(on) {
   $('drawbtn').style.display = on ? 'none' : 'block';
   $('drawbar').style.display = on ? 'flex' : 'none';
   $('hint').textContent = on ? 'Klicka ut hörnen runt solcellerna. Spara (Enter) när ytan är klar.'
-                             : 'Klicka på en gul ruta för att markera den.';
+                             : 'Klicka på en gul ruta för att markera den, eller på en missad solcell för att lägga en prick.';
   map.getCanvas().style.cursor = on ? 'crosshair' : '';
 }
 
@@ -103,6 +107,8 @@ function popup(lngLat, html, actions) {
   const div = document.createElement('div');
   div.className = 'pop'; div.innerHTML = html;
   const p = new maplibregl.Popup({ closeButton: false }).setLngLat(lngLat).setDOMContent(div).addTo(map);
+  popupOpen = true;
+  p.on('close', () => setTimeout(() => { popupOpen = false; }, 0));
   for (const [cls, label, act] of actions) {
     const b = document.createElement('button');
     b.className = cls; b.textContent = label;
@@ -120,17 +126,20 @@ async function markDetection(id, label) {
 map.on('load', async () => {
   const [det, saved] = await Promise.all([fetch(`maps/${name}/detections.geojson`).then(r => r.json()),
                                           fetch(`api/map?name=${encodeURIComponent(name)}`).then(r => r.json())]);
-  detections = det; marks = saved.marks; $('title').textContent = saved.title || name;
+  detections = det; marks = { detections: {}, missed: {}, points: {}, ...saved.marks }; $('title').textContent = saved.title || name;
   const empty = { type: 'FeatureCollection', features: [] };
   map.addSource('det', { type: 'geojson', data: empty });
   map.addSource('missed', { type: 'geojson', data: empty });
   map.addSource('draft', { type: 'geojson', data: empty });
+  map.addSource('points', { type: 'geojson', data: empty });
   const color = ['match', ['get', 'mark'], 'not_pv', '#ff2a2a', 'pv', '#2aff6a', '#ffd400'];
   map.addLayer({ id: 'det-fill', type: 'fill', source: 'det', paint: {
     'fill-color': color, 'fill-opacity': ['match', ['get', 'mark'], 'not_pv', 0.35, 0.01] } });
   map.addLayer({ id: 'det', type: 'line', source: 'det', paint: { 'line-color': color, 'line-width': 2 } });
   map.addLayer({ id: 'missed-fill', type: 'fill', source: 'missed', paint: { 'fill-color': '#4aa3ff', 'fill-opacity': 0.35 } });
   map.addLayer({ id: 'missed', type: 'line', source: 'missed', paint: { 'line-color': '#4aa3ff', 'line-width': 2 } });
+  map.addLayer({ id: 'points', type: 'circle', source: 'points', paint: {
+    'circle-radius': 7, 'circle-color': '#4aa3ff', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
   map.addLayer({ id: 'draft-line', type: 'line', source: 'draft', paint: {
     'line-color': '#4aa3ff', 'line-width': 2, 'line-dasharray': [2, 1] } });
   map.addLayer({ id: 'draft-pt', type: 'circle', source: 'draft', filter: ['==', ['geometry-type'], 'Point'],
@@ -151,8 +160,19 @@ map.on('load', async () => {
       }
       points.push(p); renderDraft(); return;
     }
-    const hit = map.queryRenderedFeatures(e.point, { layers: ['missed-fill', 'det-fill'] })[0];
-    if (!hit) return;
+    if (popupOpen) return;             // this click only closes the open popup
+    const box = [[e.point.x - 6, e.point.y - 6], [e.point.x + 6, e.point.y + 6]];
+    const hit = map.queryRenderedFeatures(box, { layers: ['points', 'missed-fill', 'det-fill'] })[0];
+    if (!hit) {
+      const id = 'p' + Date.now(), p = [e.lngLat.lng, e.lngLat.lat].map(v => Math.round(v * 1e7) / 1e7);
+      marks.points[id] = p; refresh();
+      return post({ kind: 'point', id, point: p });
+    }
+    if (hit.layer.id === 'points') {
+      const id = hit.properties.pid;
+      return popup(e.lngLat, 'Missad solcell', [['clear', 'Ta bort pricken', async () => {
+        delete marks.points[id]; refresh(); await post({ kind: 'point', id, point: null }); }]]);
+    }
     if (hit.layer.id === 'missed-fill') {
       const id = hit.properties.mid;
       return popup(e.lngLat, 'Missad solcell (inritad av dig)', [['clear', 'Ta bort', async () => {
@@ -166,8 +186,8 @@ map.on('load', async () => {
   });
   map.on('mousemove', e => {
     if (drawing) return;
-    const n = map.queryRenderedFeatures(e.point, { layers: ['missed-fill', 'det-fill'] }).length;
-    map.getCanvas().style.cursor = n ? 'pointer' : '';
+    const n = map.queryRenderedFeatures(e.point, { layers: ['points', 'missed-fill', 'det-fill'] }).length;
+    map.getCanvas().style.cursor = n ? 'pointer' : 'cell';
   });
 });
 

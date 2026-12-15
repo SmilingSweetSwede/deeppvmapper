@@ -38,12 +38,14 @@ y = maxy - v * (maxy - miny).
 
    then open http://host:port/map?name=malmo. Marks go to
    {root}/maps/{name}/marks.json as {"detections": {id: 'pv' | 'not_pv'},
-   "missed": {id: [[lon, lat], ...]}}.
+   "missed": {id: [[lon, lat], ...]}, "points": {id: [lon, lat]}}: a click on an
+   empty spot marks a missed panel with a point, or it can be drawn in.
 
     python sweden/review.py map-export --name malmo --root ~/pv-data/review --out ~/pv-data/review/malmo_map
 
    writes {out}_not_pv.geojson (detections marked wrong), {out}_pv.geojson
-   (detections marked right) and {out}_missed.geojson (panels drawn in).
+   (detections marked right), {out}_missed.geojson (panels drawn in) and
+   {out}_missed_points.geojson (missed panels marked with a point).
 """
 
 import argparse
@@ -147,14 +149,18 @@ def map_export(args):
         with open(os.path.join(folder, 'marks.json')) as f:
             marks = json.load(f)
     except FileNotFoundError:
-        marks = {'detections': {}, 'missed': {}}
-    out = {'pv': [], 'not_pv': [], 'missed': []}
+        marks = {}
+    marks = {'detections': {}, 'missed': {}, 'points': {}, **marks}
+    out = {'pv': [], 'not_pv': [], 'missed': [], 'missed_points': []}
     for item, label in marks['detections'].items():
         if item in detections:
             out[label].append(detections[item])
     out['missed'] = [{'type': 'Feature', 'properties': {'id': item},
                       'geometry': {'type': 'Polygon', 'coordinates': [ring + ring[:1]]}}
                      for item, ring in marks['missed'].items()]
+    out['missed_points'] = [{'type': 'Feature', 'properties': {'id': item},
+                             'geometry': {'type': 'Point', 'coordinates': point}}
+                            for item, point in marks['points'].items()]
     prefix = os.path.expanduser(args.out)
     for label, rows in out.items():
         with open('{}_{}.geojson'.format(prefix, label), 'w') as f:
@@ -318,7 +324,8 @@ def serve(args):
             item, kind = str(data.get('id', '')), data.get('kind')
             if not folder or not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', item):
                 return self.send_json({'error': 'bad request'}, 400)
-            marks = read(folder, 'marks.json') or {'detections': {}, 'missed': {}}
+            marks = {'detections': {}, 'missed': {}, 'points': {}, **read(folder, 'marks.json')}
+            point = data.get('point')
             if kind == 'detection' and data.get('label') in ('pv', 'not_pv', None):
                 marks['detections'].pop(item, None)
                 if data['label']:
@@ -327,6 +334,11 @@ def serve(args):
                 marks['missed'].pop(item, None)
                 if data['ring']:
                     marks['missed'][item] = [[float(x), float(y)] for x, y in data['ring']]
+            elif kind == 'point' and (point is None or (isinstance(point, list) and len(point) == 2 and
+                                                       valid_lonlat_ring([point] * 3))):
+                marks['points'].pop(item, None)
+                if point:
+                    marks['points'][item] = [float(point[0]), float(point[1])]
             else:
                 return self.send_json({'error': 'bad request'}, 400)
             write(folder, 'marks.json', marks)

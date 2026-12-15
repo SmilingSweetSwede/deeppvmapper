@@ -191,6 +191,8 @@ def main():
     parser.add_argument('--ignore-score', type=float, default=0.65)
     parser.add_argument('--cls-lr', type=float, default=2e-5)
     parser.add_argument('--seg-lr', type=float, default=1e-5)
+    parser.add_argument('--point-weight', type=int, default=1,
+                        help='repeat the patches on --pv-points this many times per classifier epoch')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
 
@@ -211,7 +213,7 @@ def main():
 
     # ---- classifier
     def cls_samples():
-        return positives + points + hard + random.sample(easy, min(len(easy), len(positives)))
+        return positives + points * args.point_weight + hard + random.sample(easy, min(len(easy), len(positives)))
 
     def cls_loss(model, images, _, chunk):
         target = torch.tensor([int(s in positive_set) for s in chunk], device=device)
